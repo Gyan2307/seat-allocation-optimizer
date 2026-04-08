@@ -41,6 +41,8 @@ def load_candidates(csv2_path: str) -> List[Dict[str, str]]:
     return candidates
 
 
+WAITLISTED_LABEL = 'WL'
+
 def parse_preferences(pref_string: str) -> List[str]:
     
     if not pref_string or pref_string.strip() == '':
@@ -74,7 +76,7 @@ def validate_seat_capacity(
         prev_allot = candidate.get(prev_iter_allot_col, '').strip()
         
         # Count if accepted and not withdrawn
-        if accepted == 'Yes' and withdrawn != 'Yes' and prev_allot and prev_allot != 'Waitlisted':
+        if accepted == 'Yes' and withdrawn != 'Yes' and prev_allot and prev_allot not in {'Waitlisted', 'WL'}:
             branch_counts[prev_allot] = branch_counts.get(prev_allot, 0) + 1
     
     # Validate against available seats
@@ -120,10 +122,9 @@ def compute_available_seats(
         if accepted == 'Yes' and withdrawn != 'Yes':
             prev_allot = candidate.get(prev_iter_col, '').strip()
             
-            if prev_allot and prev_allot != 'Waitlisted':
+            if prev_allot and prev_allot not in {'Waitlisted', 'WL'}:
                 if prev_allot in available_seats:
                     available_seats[prev_allot] -= 1
-    
     return available_seats
 
 
@@ -148,14 +149,13 @@ def get_eligible_preferences(
 ) -> List[str]:
 
     if lock_type == "Branch":
-        if current_branch and current_branch != 'Waitlisted':
-            branch_prefix = current_branch[:-1]
-            return [p for p in preferences if p[:-1] == branch_prefix]
+        if current_branch and current_branch not in {'Waitlisted', 'WL'}:
+            return [current_branch]
         else:
             return preferences
     
     if lock_type == "Campus":
-        if current_branch and current_branch != 'Waitlisted':
+        if current_branch and current_branch not in {'Waitlisted', 'WL'}:
             campus = current_branch[-1]
             return [p for p in preferences if p[-1] == campus]
         else:
@@ -166,7 +166,7 @@ def get_eligible_preferences(
 
 def can_upgrade(current_branch: str, new_branch: str, preferences: List[str]) -> bool:
 
-    if current_branch == 'Waitlisted':
+    if current_branch in {'Waitlisted', 'WL'}:
         return True
     
     try:
@@ -176,11 +176,48 @@ def can_upgrade(current_branch: str, new_branch: str, preferences: List[str]) ->
     except ValueError:
         return False
 
+
+def resolve_bracketing(
+    merit_number: str,
+    branch: str,
+    allocations_by_merit: Dict[str, set],
+    available_seats: Dict[str, int],
+    seat_increase_stats: Dict[str, int]
+) -> bool:
+    """
+    Resolve same-merit bracketing by allowing a second candidate with the same merit
+    number to take a branch that has already been allocated within that merit group.
+
+    If the branch is already in the allocations for this merit and no seats are available,
+    we conceptually add one extra seat for the branch and count it as a seat increase.
+    """
+    if branch not in allocations_by_merit.get(merit_number, set()):
+        return False
+
+    if branch not in available_seats:
+        return False
+
+    if available_seats[branch] > 0:
+        return False
+
+    # Track the seat increase while preserving the branch's remaining count at 0.
+    available_seats[branch] += 1
+    seat_increase_stats[branch] = seat_increase_stats.get(branch, 0) + 1
+    available_seats[branch] -= 1
+    return True
+
+
 def process_iteration_1(
     candidates: List[Dict[str, str]],
     available_seats: Dict[str, int]
-) -> None:
+) -> Dict[str, int]:
+    merit_allocations: Dict[str, set] = {}
+    seat_increase_stats: Dict[str, int] = {}
+
     for candidate in candidates:
+        merit_number = candidate.get('Merit Number', '').strip()
+        merit_allocations.setdefault(merit_number, set())
+
         pref_string = candidate.get('Preference', '')
         preferences = parse_preferences(pref_string)
         
@@ -190,25 +227,40 @@ def process_iteration_1(
             if branch in available_seats and available_seats[branch] > 0:
                 candidate['Iter1 Allot'] = branch
                 available_seats[branch] -= 1
+                merit_allocations[merit_number].add(branch)
+                allocated = True
+                break
+
+            if resolve_bracketing(merit_number, branch, merit_allocations, available_seats, seat_increase_stats):
+                candidate['Iter1 Allot'] = branch
+                merit_allocations[merit_number].add(branch)
                 allocated = True
                 break
         
         if not allocated:
-            candidate['Iter1 Allot'] = 'Waitlisted'
+            candidate['Iter1 Allot'] = WAITLISTED_LABEL
+
+    return seat_increase_stats
 
 
 def process_iteration_n(
     candidates: List[Dict[str, str]],
     available_seats: Dict[str, int],
     iteration_num: int
-) -> None:
+) -> Dict[str, int]:
 
     prev_iter_col = f'Iter{iteration_num - 1} Allot'
     curr_iter_col = f'Iter{iteration_num} Allot'
     prev_iter_accepted_col = f'Iter{iteration_num - 1} Accepted'
     prev_iter_withdrawn_col = f'Iter{iteration_num - 1} Withdrawn'
-    
+
+    merit_allocations: Dict[str, set] = {}
+    seat_increase_stats: Dict[str, int] = {}
+
     for candidate in candidates:
+        merit_number = candidate.get('Merit Number', '').strip()
+        merit_allocations.setdefault(merit_number, set())
+
         pref_string = candidate.get('Preference', '')
         preferences = parse_preferences(pref_string)
         
@@ -218,8 +270,8 @@ def process_iteration_n(
         lock_type = get_lock_type(candidate, iteration_num)
         
         # Skip if not accepted or if withdrawn in previous iteration
-        if accepted != 'Yes' or withdrawn == 'Yes':
-            candidate[curr_iter_col] = prev_allot
+        if accepted == 'No' or withdrawn == 'Yes':
+            candidate[curr_iter_col] = ''
             continue
 
         eligible_prefs = get_eligible_preferences(preferences, lock_type, prev_allot)
@@ -231,16 +283,28 @@ def process_iteration_n(
                 continue
             
             if branch in available_seats and available_seats[branch] > 0:
-                if prev_allot != 'Waitlisted':
+                if prev_allot not in {'Waitlisted', 'WL'}:
                     available_seats[prev_allot] += 1
                 
                 available_seats[branch] -= 1
                 candidate[curr_iter_col] = branch
+                merit_allocations[merit_number].add(branch)
+                upgraded = True
+                break
+
+            if resolve_bracketing(merit_number, branch, merit_allocations, available_seats, seat_increase_stats):
+                if prev_allot not in {'Waitlisted', 'WL'}:
+                    available_seats[prev_allot] += 1
+
+                candidate[curr_iter_col] = branch
+                merit_allocations[merit_number].add(branch)
                 upgraded = True
                 break
         
         if not upgraded:
-            candidate[curr_iter_col] = prev_allot
+            candidate[curr_iter_col] = 'WL' if prev_allot in {'Waitlisted', 'WL'} else prev_allot
+
+    return seat_increase_stats
 
 
 def write_csv1(
@@ -348,7 +412,7 @@ def process_iteration(
         accepted_col = f'Iter{iter_num} Accepted'
         withdrawn_col = f'Iter{iter_num} Withdrawn'
         
-        if allot_col in fieldnames:
+        if allot_col in fieldnames or iter_num == iteration_number:
             new_fieldnames.append(allot_col)
         if lock_col in fieldnames:
             new_fieldnames.append(lock_col)
@@ -365,12 +429,13 @@ def process_iteration(
     
     available_seats = compute_available_seats(seat_matrix, candidates, iteration_number)
     
+    seat_increase_stats: Dict[str, int] = {}
     if iteration_number == 1:
         print("Processing Iteration 1 allocations...")
-        process_iteration_1(candidates, available_seats)
+        seat_increase_stats = process_iteration_1(candidates, available_seats)
     else:
         print(f"Processing Iteration {iteration_number} with upgrades...")
-        process_iteration_n(candidates, available_seats, iteration_number)
+        seat_increase_stats = process_iteration_n(candidates, available_seats, iteration_number)
     
     csv1_output = csv1_path.replace('.csv', '_output.csv')
     csv2_output = csv2_path.replace('.csv', f'_after_iter{iteration_number}.csv')
@@ -381,13 +446,18 @@ def process_iteration(
     print("Writing updated candidates...")
     write_csv2(candidates, csv2_output, fieldnames, iteration_number)
     
+    if seat_increase_stats:
+        print("\nBracketed same-merit seat increases:")
+        for branch, count in sorted(seat_increase_stats.items()):
+            print(f"  {branch}: +{count} seat{'s' if count != 1 else ''}")
+
     total_allocated = sum(
         1 for c in candidates
-        if c.get(f'Iter{iteration_number} Allot', '').strip() not in ['', 'Waitlisted']
+        if c.get(f'Iter{iteration_number} Allot', '').strip() not in ['', 'WL', 'Waitlisted']
     )
     total_waitlisted = sum(
         1 for c in candidates
-        if c.get(f'Iter{iteration_number} Allot', '').strip() == 'Waitlisted'
+        if c.get(f'Iter{iteration_number} Allot', '').strip() in {'WL', 'Waitlisted'}
     )
     
     print(f"\n=== Iteration {iteration_number} Complete ===")
